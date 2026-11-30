@@ -43,7 +43,7 @@ class GoogleStore {
   }
   async status() {
     const [token, resources] = await Promise.all([this.load('token'), this.load('resources')]);
-    return { configured: this.configured, connected: Boolean(token.refresh_token || token.access_token),
+    return { configured: this.configured, connected: !token.reauthRequired && Boolean(token.refresh_token || token.access_token), reauthRequired: Boolean(token.reauthRequired),
       ready: Boolean(resources.spreadsheetId && resources.folderId),
       user: token.user ? { name: token.user.name, email: token.user.email } : null,
       sheetUrl: resources.spreadsheetId ? `https://docs.google.com/spreadsheets/d/${resources.spreadsheetId}/edit` : null,
@@ -63,7 +63,14 @@ class GoogleStore {
       signal: AbortSignal.timeout(30000),
     });
     const data = await response.json();
-    if (!response.ok) throw fail('Connexion Google expirée ou refusée. Reconnectez le même compte Google.', 401);
+    if (!response.ok) {
+      const reason=['invalid_grant','invalid_client','unauthorized_client'].includes(data.error)?data.error:'oauth_error';
+      const message=reason==='invalid_client'||reason==='unauthorized_client'
+        ? 'Configuration OAuth Google refusée. Vérifiez le client ID et le secret dans la configuration de MyCompta.'
+        : response.status>=500 ? 'Google est temporairement indisponible. Réessayez dans quelques instants.'
+        : 'Autorisation Google expirée ou révoquée. Reconnectez le stockage Google avec le compte propriétaire du foyer.';
+      throw Object.assign(fail(message,response.status>=500?502:401),{oauthError:reason});
+    }
     return data;
   }
   async authenticateCode(code, drive = true) {
@@ -82,7 +89,8 @@ class GoogleStore {
     const resources = await this.load('resources');
     if (resources.ownerId && resources.ownerId !== token.user.id) throw fail('Cet espace appartient à un autre compte Google. Reconnectez le compte utilisé lors de sa création.', 409);
     const previous = await this.load('token');
-    if (!token.refresh_token && previous.user?.id === token.user.id) token.refresh_token = previous.refresh_token;
+    if (!token.refresh_token && previous.user?.id === token.user.id && !previous.reauthRequired) token.refresh_token = previous.refresh_token;
+    if (!token.refresh_token && previous.reauthRequired) throw fail('Google n’a pas fourni de nouvelle autorisation permanente. Relancez la reconnexion du stockage et acceptez les autorisations Drive.',401);
     await this.save('token', token);
   }
   async exchangeCode(code) {
@@ -90,10 +98,16 @@ class GoogleStore {
   }
   async accessToken() {
     const token = await this.load('token');
+    if (token.reauthRequired) throw fail('Autorisation Google expirée. Reconnectez le stockage Google avec le compte propriétaire du foyer.',401);
     if (token.access_token && token.expires_at > Date.now() + 60000) return token.access_token;
     if (!token.refresh_token) throw fail('Connectez votre compte Google.', 401);
     if (!this.refreshing) this.refreshing = (async () => {
-      const refreshed = await this.tokenRequest({ refresh_token: token.refresh_token, grant_type: 'refresh_token' });
+      let refreshed;
+      try { refreshed = await this.tokenRequest({ refresh_token: token.refresh_token, grant_type: 'refresh_token' }); }
+      catch(error) {
+        if (error.oauthError === 'invalid_grant') await this.save('token', { ...token, reauthRequired:true });
+        throw error;
+      }
       await this.save('token', { ...token, ...refreshed, expires_at: Date.now() + refreshed.expires_in * 1000 });
       return refreshed.access_token;
     })().finally(() => { this.refreshing = null; });

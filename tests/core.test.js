@@ -276,3 +276,33 @@ test('uncategorized transfers get an automatic category without changing amounts
   assert.equal(validateOperation(operation({ type:'transfer', category:'Logement' })).category, 'Logement');
   assert.equal(validateOperation(operation({ category:'\u00c0 cat\u00e9goriser' })).category, '\u00c0 cat\u00e9goriser');
 });
+
+test('revoked Google authorization offers reconnection without losing the workspace and accepts a fresh owner grant',async t=>{
+ let renewals=0;
+ const store=await withStore(t,async(url,options)=>{
+  if(url.endsWith('/token')){
+   const fields=new URLSearchParams(options.body);
+   if(fields.get('grant_type')==='refresh_token'){renewals++;return new Response(JSON.stringify({error:'invalid_grant',error_description:'PRIVATE_DETAIL'}),{status:400});}
+   return json({access_token:'new-access',refresh_token:'new-refresh',expires_in:3600,scope:'openid email profile https://www.googleapis.com/auth/drive.file'});
+  }
+  return json({sub:'owner',name:'Test',email:'owner@example.test',email_verified:true});
+ });
+ const resources={ownerId:'owner',spreadsheetId:'sheet',folderId:'folder'};
+ await store.save('resources',resources);
+ await store.save('token',{user:{id:'owner',email:'owner@example.test'},refresh_token:'revoked',expires_at:0});
+ await assert.rejects(()=>store.accessToken(),error=>error.status===401&&error.oauthError==='invalid_grant'&&!error.message.includes('PRIVATE_DETAIL'));
+ const status=await store.status();assert.equal(status.connected,false);assert.equal(status.reauthRequired,true);assert.equal(status.ready,true);
+ assert.deepEqual(await store.load('resources'),resources);
+ await assert.rejects(()=>store.accessToken());assert.equal(renewals,1);
+ await store.exchangeCode('new-code');
+ assert.equal((await store.status()).connected,true);assert.equal((await store.status()).reauthRequired,false);
+ assert.equal(await store.accessToken(),'new-access');assert.deepEqual(await store.load('resources'),resources);
+});
+test('temporary Google failures and client configuration errors do not discard a refresh token',async t=>{
+ for(const [code,http,pattern] of [['invalid_client',400,/Configuration/],['server_error',503,/temporairement/]]){
+  const store=await withStore(t,async()=>new Response(JSON.stringify({error:code}),{status:http}));
+  await store.save('token',{refresh_token:'keep-me',expires_at:0});
+  await assert.rejects(()=>store.accessToken(),pattern);
+  assert.equal((await store.load('token')).refresh_token,'keep-me');assert.equal((await store.status()).reauthRequired,false);
+ }
+});

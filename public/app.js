@@ -129,7 +129,7 @@ $('#supplier-category').innerHTML = options(categories.filter(c => c !== 'À cat
 async function api(url, options = {}) {
   const response = await fetch(url, { ...options, headers: { 'X-MyCompta': '1', ...options.headers } });
   const result = await response.json();
-  if (!response.ok) throw Object.assign(new Error(result.error || 'La requête a échoué.'),result);
+  if (!response.ok) throw Object.assign(new Error(result.error || 'La requête a échoué.'),result,{status:response.status});
   return result;
 }
 function message(text, error = false) {
@@ -144,7 +144,12 @@ async function action(fn, success) {
   document.body.setAttribute('aria-busy', 'true');
   document.querySelectorAll('button[type="submit"],#setup,#disconnect,#refresh,#categorize-existing').forEach(b => { b.disabled = true; });
   try { await fn(); if (success) message(success); }
-  catch (error) { message(error.message, true); }
+  catch (error) {
+    if (error.status === 401 && !state.demo) {
+      try {state.status=await api('/api/status');render();showView('settings');} catch {}
+    }
+    message(error.message, true);
+  }
   finally {
     state.busy = false;
     document.body.removeAttribute('aria-busy');
@@ -500,7 +505,10 @@ function render() {
   $('#google-account').classList.toggle('connected', Boolean(s.connected));
   $('#connection-state').innerHTML = `<div class="banner">${!s.configured ? 'Configuration Google à compléter. Suivez les étapes ci-dessous.' : !s.connected ? 'Configuration prête. Connectez votre compte Google.' : !s.ready ? 'Google est connecté. Créez votre espace pour commencer.' : 'Espace configuré. Votre tableur et votre dossier sont prêts.'}</div>`;
   if (s.connected && s.user) $('#connection-state').insertAdjacentHTML('afterbegin', `<div class="account-card"><span class="account-avatar">${esc((s.user.name || s.user.email).slice(0, 1).toUpperCase())}</span><div><strong>${esc(s.user.name)}</strong><span>${esc(s.user.email)}</span></div><span class="chip">Compte connecté</span></div>`);
-  $('#connect').hidden = s.connected;
+  $('#connect').hidden = s.connected && (!s.reauthRequired || (s.multiUser && s.role !== 'owner'));
+  $('#connect').href = s.multiUser && s.authenticated && s.role === 'owner' ? '/auth/google?drive=1' : '/auth/google';
+  $('#connect').textContent = s.reauthRequired ? 'Reconnecter Google →' : 'Connecter Google →';
+  if (s.reauthRequired) $('#connection-state').insertAdjacentHTML('beforeend','<p class="banner">L’autorisation du stockage Google a expiré ou a été révoquée. Le propriétaire doit reconnecter le même compte Google. Le tableur et les PDF existants sont conservés.</p>');
   $('#connect').classList.toggle('disabled', !s.configured);
   $('#connect').setAttribute('aria-disabled', String(!s.configured));
   $('#setup').hidden = !s.connected || (s.multiUser && (s.role !== 'owner' || !s.driveConnected));
